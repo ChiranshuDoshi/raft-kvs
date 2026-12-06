@@ -33,7 +33,9 @@ type Config struct {
 	Peers             []uint64 // every voter, including ID
 	ElectionTimeout   int64    // actual timeout is random in [T, 2T)
 	HeartbeatInterval int64
-	Rand              *rand.Rand
+	// MaxEntriesPerAppend bounds one append message; 0 means unbounded.
+	MaxEntriesPerAppend int
+	Rand                *rand.Rand
 }
 
 // HardState must be durable before any message that depends on it is sent.
@@ -300,5 +302,8 @@ func (n *Node) becomeLeader(now int64) {
 			n.prog[p] = &progress{next: n.log.lastIndex() + 1, heard: now}
 		}
 	}
+	// A no-op in the new term lets entries from earlier terms commit.
+	n.appendNew(nil)
+	n.maybeCommit()
 	n.broadcast(now)
 }
