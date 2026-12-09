@@ -11,11 +11,7 @@ func (n *Node) Propose(data []byte) (index, term uint64, ok bool) {
 	}
 	index = n.appendNew(data)
 	n.maybeCommit()
-	for _, p := range n.cfg.Peers {
-		if p != n.cfg.ID {
-			n.sendAppend(p)
-		}
-	}
+	n.proposed = true // Ready sends one append covering every new proposal
 	return index, n.hs.Term, true
 }
 
@@ -35,6 +31,7 @@ func (n *Node) markUnstable(i uint64) {
 // broadcast sends an append, possibly empty, to every follower.
 func (n *Node) broadcast(now int64) {
 	n.heartbeatDue = now + n.cfg.HeartbeatInterval
+	n.proposed = false
 	for _, p := range n.cfg.Peers {
 		if p != n.cfg.ID {
 			n.sendAppend(p)

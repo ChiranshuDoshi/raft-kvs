@@ -82,6 +82,7 @@ type Node struct {
 	msgs     []*pb.Message
 	hsDirty  bool
 	unstable uint64 // first log index not yet handed to Ready; 0 if none
+	proposed bool   // there are proposals not yet sent to followers
 }
 
 // New returns a follower restored from durable state.
@@ -110,6 +111,14 @@ func (n *Node) Commit() uint64 { return n.commit }
 // Ready drains pending work.
 func (n *Node) Ready() Ready {
 	var rd Ready
+	if n.proposed && n.role == Leader {
+		for _, p := range n.cfg.Peers {
+			if p != n.cfg.ID {
+				n.sendAppend(p)
+			}
+		}
+	}
+	n.proposed = false
 	if n.hsDirty {
 		hs := n.hs
 		rd.HardState = &hs

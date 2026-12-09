@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package kv;
+
+option go_package = "github.com/ChiranshuDoshi/raft-kvs/proto/kvpb";
+
+enum Op {
+  OP_UNKNOWN = 0;
+  OP_GET = 1;
+  OP_PUT = 2;
+  OP_APPEND = 3;
+  OP_CAS = 4;
+  OP_DELETE = 5;
+}
+
+message Request {
+  Op op = 1;
+  string key = 2;
+  bytes value = 3;
+  bytes expected = 4; // CAS only
+  // A client issues one request at a time and numbers them, so a retry of an
+  // already applied write is answered from cache instead of applied again.
+  uint64 client_id = 5;
+  uint64 seq = 6;
+}
+
+enum Status {
+  STATUS_OK = 0;
+  STATUS_NOT_LEADER = 1; // outcome unknown: retry with the same seq
+}
+
+message Response {
+  Status status = 1;
+  bytes value = 2;
+  bool found = 3;   // the key existed before this request
+  bool swapped = 4; // CAS succeeded
+  uint64 leader = 5;
+}
+
+// State is the key-value state machine as stored in a Raft snapshot.
+message State {
+  map<string, bytes> data = 1;
+  map<uint64, Session> sessions = 2;
+}
+
+message Session {
+  uint64 seq = 1;
+  Response response = 2;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  uint64 id = 1;
+  string role = 2;
+  uint64 term = 3;
+  uint64 leader = 4;
+  uint64 commit = 5;
+}
+
+service KV {
+  rpc Do(Request) returns (Response);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
