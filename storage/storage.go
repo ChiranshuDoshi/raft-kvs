@@ -1,0 +1,49 @@
+// Package storage makes a Raft node's state durable.
+package storage
+
+import (
+	pb "github.com/ChiranshuDoshi/raft-kvs/proto/raftpb"
+	"github.com/ChiranshuDoshi/raft-kvs/raft"
+)
+
+// Storage persists the output of raft.Ready. Save must be durable when it
+// returns.
+type Storage interface {
+	Load() (raft.HardState, []*pb.Entry, error)
+	// Save records hs (if non-nil) and replaces the stored log from
+	// entries[0].Index onward.
+	Save(hs *raft.HardState, entries []*pb.Entry) error
+	Close() error
+}
+
+// replaceFrom overwrites log from entries[0].Index on; log[0] has index base+1.
+func replaceFrom(log []*pb.Entry, base uint64, entries []*pb.Entry) []*pb.Entry {
+	if len(entries) == 0 {
+		return log
+	}
+	return append(log[:entries[0].Index-base-1:entries[0].Index-base-1], entries...)
+}
+
+// Memory is a Storage that survives only as long as the process. The simulator
+// keeps one per node across simulated crashes.
+type Memory struct {
+	hs      raft.HardState
+	entries []*pb.Entry
+}
+
+// Load returns the stored state.
+func (m *Memory) Load() (raft.HardState, []*pb.Entry, error) {
+	return m.hs, append([]*pb.Entry(nil), m.entries...), nil
+}
+
+// Save stores hs and entries.
+func (m *Memory) Save(hs *raft.HardState, entries []*pb.Entry) error {
+	if hs != nil {
+		m.hs = *hs
+	}
+	m.entries = replaceFrom(m.entries, 0, entries)
+	return nil
+}
+
+// Close does nothing.
+func (m *Memory) Close() error { return nil }
