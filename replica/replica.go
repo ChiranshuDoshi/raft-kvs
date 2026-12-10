@@ -1,0 +1,122 @@
+// Package replica joins a Raft node, its storage and the key-value state
+// machine. Like raft.Node it is single-threaded and takes time as an argument,
+// so the server and the simulator run exactly the same code.
+package replica
+
+import (
+	"fmt"
+	"sort"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/ChiranshuDoshi/raft-kvs/kv"
+	"github.com/ChiranshuDoshi/raft-kvs/proto/kvpb"
+	pb "github.com/ChiranshuDoshi/raft-kvs/proto/raftpb"
+	"github.com/ChiranshuDoshi/raft-kvs/raft"
+	"github.com/ChiranshuDoshi/raft-kvs/storage"
+)
+
+type pending struct {
+	term uint64
+	done func(*kvpb.Response)
+}
+
+// Replica is one server's consensus and state machine.
+type Replica struct {
+	Node    *raft.Node
+	store   *kv.Store
+	disk    storage.Storage
+	send    func(*pb.Message)
+	pending map[uint64]pending // by log index
+}
+
+// New restores a replica from disk. send must not block.
+func New(cfg raft.Config, disk storage.Storage, send func(*pb.Message), now int64) (*Replica, error) {
+	hs, entries, err := disk.Load()
+	if err != nil {
+		return nil, err
+	}
+	return &Replica{
+		Node:    raft.New(cfg, hs, entries, now),
+		store:   kv.NewStore(),
+		disk:    disk,
+		send:    send,
+		pending: map[uint64]pending{},
+	}, nil
+}
+
+// Submit starts a client request. done is called exactly once, from a later
+// call into the replica (or immediately), and must not block.
+func (r *Replica) Submit(now int64, req *kvpb.Request, done func(*kvpb.Response)) {
+	data, err := proto.Marshal(req)
+	if err != nil {
+		panic(err)
+	}
+	index, term, ok := r.Node.Propose(data)
+	if !ok {
+		done(r.notLeader())
+		return
+	}
+	r.pending[index] = pending{term: term, done: done}
+}
+
+func (r *Replica) notLeader() *kvpb.Response {
+	return &kvpb.Response{Status: kvpb.Status_STATUS_NOT_LEADER, Leader: r.Node.Leader()}
+}
+
+// Flush persists, sends and applies whatever earlier calls produced. An error
+// means durability is lost and the replica must stop.
+func (r *Replica) Flush() error {
+	rd := r.Node.Ready()
+	if err := r.disk.Save(rd.HardState, rd.Entries); err != nil {
+		return fmt.Errorf("persist: %w", err)
+	}
+	for _, m := range rd.Messages {
+		r.send(m)
+	}
+	for _, e := range rd.Committed {
+		if err := r.apply(e); err != nil {
+			return err
+		}
+	}
+	if r.Node.Role() != raft.Leader {
+		r.failPending()
+	}
+	return nil
+}
+
+func (r *Replica) apply(e *pb.Entry) error {
+	var resp *kvpb.Response
+	if len(e.Data) > 0 {
+		req := &kvpb.Request{}
+		if err := proto.Unmarshal(e.Data, req); err != nil {
+			return fmt.Errorf("apply %d: %w", e.Index, err)
+		}
+		resp = r.store.Apply(req)
+	}
+	if p, ok := r.pending[e.Index]; ok {
+		delete(r.pending, e.Index)
+		if p.term == e.Term {
+			p.done(resp)
+		} else {
+			p.done(r.notLeader()) // another leader's entry took the slot
+		}
+	}
+	return nil
+}
+
+func (r *Replica) failPending() {
+	if len(r.pending) == 0 {
+		return
+	}
+	indexes := make([]uint64, 0, len(r.pending))
+	for i := range r.pending {
+		indexes = append(indexes, i)
+	}
+	// A fixed order keeps simulator runs reproducible.
+	sort.Slice(indexes, func(i, j int) bool { return indexes[i] < indexes[j] })
+	for _, i := range indexes {
+		r.pending[i].done(r.notLeader())
+		delete(r.pending, i)
+	}
+}
