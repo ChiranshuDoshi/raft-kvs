@@ -5,6 +5,8 @@ package kv
 import (
 	"bytes"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/ChiranshuDoshi/raft-kvs/proto/kvpb"
 )
 
@@ -23,6 +25,27 @@ func NewStore() *Store {
 func (s *Store) Get(key string) *kvpb.Response {
 	v, ok := s.data[key]
 	return &kvpb.Response{Value: v, Found: ok}
+}
+
+// Snapshot serializes the whole state.
+func (s *Store) Snapshot() ([]byte, error) {
+	return proto.Marshal(&kvpb.State{Data: s.data, Sessions: s.sessions})
+}
+
+// Restore replaces the state with a snapshot.
+func (s *Store) Restore(b []byte) error {
+	st := &kvpb.State{}
+	if err := proto.Unmarshal(b, st); err != nil {
+		return err
+	}
+	*s = *NewStore()
+	for k, v := range st.Data {
+		s.data[k] = v
+	}
+	for id, session := range st.Sessions {
+		s.sessions[id] = session
+	}
+	return nil
 }
 
 // Apply executes one committed request.

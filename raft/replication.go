@@ -44,6 +44,10 @@ func (n *Node) broadcast(now int64) {
 // of the following heartbeat, which rewinds next.
 func (n *Node) sendAppend(to uint64) {
 	p := n.prog[to]
+	if p.next <= n.log.snapIndex {
+		n.sendSnapshot(to, p)
+		return
+	}
 	prev := p.next - 1
 	prevTerm, _ := n.log.term(prev)
 	last := n.log.lastIndex()
@@ -54,6 +58,36 @@ func (n *Node) sendAppend(to uint64) {
 		LogIndex: prev, LogTerm: prevTerm,
 		Entries: n.log.slice(p.next, last), Commit: n.commit})
 	p.next = last + 1
+}
+
+// sendSnapshot covers a follower that needs entries already compacted away.
+func (n *Node) sendSnapshot(to uint64, p *progress) {
+	if n.now < p.snapshotUntil {
+		// Still waiting; an empty append keeps the follower from campaigning.
+		n.send(&pb.Message{Type: pb.MessageType_MSG_APPEND, To: to,
+			LogIndex: n.log.snapIndex, LogTerm: n.log.snapTerm, Commit: n.commit})
+		return
+	}
+	n.send(&pb.Message{Type: pb.MessageType_MSG_SNAPSHOT, To: to, Snapshot: n.log.snap})
+	p.snapshotUntil = n.now + n.cfg.ElectionTimeout
+	p.next = n.log.snapIndex + 1
+}
+
+func (n *Node) handleSnapshot(m *pb.Message) {
+	s := m.Snapshot
+	resp := &pb.Message{Type: pb.MessageType_MSG_APPEND_RESP, To: m.From}
+	switch t, ok := n.log.term(s.Index); {
+	case s.Index <= n.commit:
+		resp.LogIndex = n.commit
+	case ok && t == s.Term: // we already hold everything it covers
+		n.commit, resp.LogIndex = s.Index, s.Index
+	default:
+		n.log.reset(s)
+		n.commit, n.applied = s.Index, s.Index
+		n.saveSnap, n.restoreTo = true, s
+		resp.LogIndex = s.Index
+	}
+	n.send(resp)
 }
 
 func (n *Node) handleAppend(m *pb.Message) {

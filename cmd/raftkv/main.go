@@ -20,6 +20,7 @@ func main() {
 	cluster := flag.String("cluster", "1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003", "all members")
 	flag.StringVar(&cfg.DataDir, "data", "", "data directory (default data/<id>)")
 	flag.DurationVar(&cfg.ElectionTimeout, "election", 300*time.Millisecond, "election timeout")
+	flag.Uint64Var(&cfg.SnapshotEntries, "snapshot-entries", 100_000, "compact the log this often")
 	flag.Parse()
 
 	members, err := client.ParseCluster(*cluster)

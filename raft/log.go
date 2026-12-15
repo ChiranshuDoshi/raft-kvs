@@ -8,6 +8,7 @@ type raftLog struct {
 	snapIndex uint64
 	snapTerm  uint64
 	ents      []*pb.Entry
+	snap      *pb.Snapshot // the latest snapshot, kept to send to laggards
 }
 
 func (l *raftLog) lastIndex() uint64 { return l.snapIndex + uint64(len(l.ents)) }
@@ -36,6 +37,18 @@ func (l *raftLog) slice(lo, hi uint64) []*pb.Entry {
 		return nil
 	}
 	return append([]*pb.Entry(nil), l.ents[lo-l.snapIndex-1:hi-l.snapIndex]...)
+}
+
+// reset drops the whole log in favor of s.
+func (l *raftLog) reset(s *pb.Snapshot) {
+	l.snapIndex, l.snapTerm, l.snap, l.ents = s.Index, s.Term, s, nil
+}
+
+// compact drops the entries covered by s, which must be in the log.
+func (l *raftLog) compact(s *pb.Snapshot) {
+	rest := l.slice(s.Index+1, l.lastIndex())
+	l.reset(s)
+	l.ents = rest
 }
 
 // upToDate implements the election restriction of section 5.4.1.

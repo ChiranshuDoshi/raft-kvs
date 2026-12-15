@@ -45,10 +45,15 @@ type HardState struct {
 }
 
 // Ready is the work produced by earlier calls. The caller must persist
-// HardState and Entries before sending Messages.
+// HardState, Snapshot and Entries before sending Messages, then load Restore
+// into the state machine before applying Committed.
 type Ready struct {
 	HardState *HardState
-	Entries   []*pb.Entry // replace the stored log from Entries[0].Index on
+	// Snapshot, if set, replaces the stored snapshot and the whole stored
+	// log; Entries then holds everything that follows it.
+	Snapshot  *pb.Snapshot
+	Entries   []*pb.Entry // otherwise: replace the log from Entries[0].Index on
+	Restore   *pb.Snapshot
 	Messages  []*pb.Message
 	Committed []*pb.Entry
 }
@@ -57,6 +62,8 @@ type progress struct {
 	next  uint64 // next index to send
 	match uint64 // highest index known replicated
 	heard int64  // local time of the last response
+	// snapshotUntil suppresses resending a snapshot that may be in flight.
+	snapshotUntil int64
 }
 
 // Node is one Raft participant. It is not safe for concurrent use.
@@ -83,11 +90,20 @@ type Node struct {
 	hsDirty  bool
 	unstable uint64 // first log index not yet handed to Ready; 0 if none
 	proposed bool   // there are proposals not yet sent to followers
+
+	now       int64 // local time of the latest call
+	saveSnap  bool
+	restoreTo *pb.Snapshot
 }
 
-// New returns a follower restored from durable state.
-func New(cfg Config, hs HardState, entries []*pb.Entry, now int64) *Node {
-	n := &Node{cfg: cfg, hs: hs, leaderContact: now}
+// New returns a follower restored from durable state. snap may be nil; if not,
+// the caller must already have loaded it into the state machine.
+func New(cfg Config, hs HardState, snap *pb.Snapshot, entries []*pb.Entry, now int64) *Node {
+	n := &Node{cfg: cfg, hs: hs, leaderContact: now, now: now}
+	if snap != nil {
+		n.log.reset(snap)
+		n.commit, n.applied = snap.Index, snap.Index
+	}
 	n.log.ents = append(n.log.ents, entries...)
 	n.resetElectionTimer(now)
 	return n
@@ -124,10 +140,15 @@ func (n *Node) Ready() Ready {
 		rd.HardState = &hs
 		n.hsDirty = false
 	}
-	if n.unstable != 0 {
+	if n.saveSnap {
+		rd.Snapshot = n.log.snap
+		rd.Entries = n.log.slice(n.log.snapIndex+1, n.log.lastIndex())
+		n.saveSnap, n.unstable = false, 0
+	} else if n.unstable != 0 {
 		rd.Entries = n.log.slice(n.unstable, n.log.lastIndex())
 		n.unstable = 0
 	}
+	rd.Restore, n.restoreTo = n.restoreTo, nil
 	rd.Messages, n.msgs = n.msgs, nil
 	if n.commit > n.applied {
 		rd.Committed = n.log.slice(n.applied+1, n.commit)
@@ -136,8 +157,23 @@ func (n *Node) Ready() Ready {
 	return rd
 }
 
+// SnapshotIndex returns the last index covered by the snapshot.
+func (n *Node) SnapshotIndex() uint64 { return n.log.snapIndex }
+
+// Compact discards the log up to index, replacing it with data, the state
+// machine after applying exactly that index. Unapplied indexes are refused.
+func (n *Node) Compact(index uint64, data []byte) {
+	if index <= n.log.snapIndex || index > n.applied {
+		return
+	}
+	term, _ := n.log.term(index)
+	n.log.compact(&pb.Snapshot{Index: index, Term: term, Data: data})
+	n.saveSnap = true
+}
+
 // Tick advances timers.
 func (n *Node) Tick(now int64) {
+	n.now = now
 	if n.role == Leader {
 		// Check-quorum: a leader cut off from the majority steps down.
 		if now-n.quorum(now, func(p *progress) int64 { return p.heard }) > 2*n.cfg.ElectionTimeout {
@@ -156,6 +192,8 @@ func (n *Node) Tick(now int64) {
 
 // Step processes one message from a peer.
 func (n *Node) Step(now int64, m *pb.Message) {
+	n.now = now
+	fromLeader := m.Type == pb.MessageType_MSG_APPEND || m.Type == pb.MessageType_MSG_SNAPSHOT
 	isVote := m.Type == pb.MessageType_MSG_PRE_VOTE || m.Type == pb.MessageType_MSG_VOTE
 	if isVote && m.Term > n.hs.Term && n.hasLiveLeader(now) {
 		return // do not even adopt the term: the sender is disruptive
@@ -168,7 +206,7 @@ func (n *Node) Step(now int64, m *pb.Message) {
 			(m.Type == pb.MessageType_MSG_PRE_VOTE_RESP && !m.Reject)
 		if !proposed {
 			var lead uint64
-			if m.Type == pb.MessageType_MSG_APPEND {
+			if fromLeader {
 				lead = m.From
 			}
 			n.becomeFollower(now, m.Term, lead)
@@ -176,7 +214,7 @@ func (n *Node) Step(now int64, m *pb.Message) {
 	case m.Term < n.hs.Term:
 		// Tell stale senders about the newer term.
 		switch m.Type {
-		case pb.MessageType_MSG_APPEND:
+		case pb.MessageType_MSG_APPEND, pb.MessageType_MSG_SNAPSHOT:
 			n.send(&pb.Message{Type: pb.MessageType_MSG_APPEND_RESP, To: m.From, Reject: true})
 		case pb.MessageType_MSG_PRE_VOTE:
 			n.send(&pb.Message{Type: pb.MessageType_MSG_PRE_VOTE_RESP, To: m.From, Reject: true})
@@ -209,11 +247,15 @@ func (n *Node) Step(now int64, m *pb.Message) {
 		if n.role == Candidate && n.tally(m) {
 			n.becomeLeader(now)
 		}
-	case pb.MessageType_MSG_APPEND:
+	case pb.MessageType_MSG_APPEND, pb.MessageType_MSG_SNAPSHOT:
 		n.role, n.lead = Follower, m.From
 		n.leaderContact = now
 		n.resetElectionTimer(now)
-		n.handleAppend(m)
+		if m.Type == pb.MessageType_MSG_APPEND {
+			n.handleAppend(m)
+		} else {
+			n.handleSnapshot(m)
+		}
 	case pb.MessageType_MSG_APPEND_RESP:
 		if n.role == Leader {
 			n.handleAppendResp(now, m)

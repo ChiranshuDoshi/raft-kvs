@@ -28,21 +28,47 @@ type Replica struct {
 	disk    storage.Storage
 	send    func(*pb.Message)
 	pending map[uint64]pending // by log index
+
+	snapshotEvery uint64
+	applied       uint64
+}
+
+// Config describes a replica.
+type Config struct {
+	Raft raft.Config
+	// SnapshotEntries compacts the log after this many applied entries; 0
+	// never compacts.
+	SnapshotEntries uint64
 }
 
 // New restores a replica from disk. send must not block.
-func New(cfg raft.Config, disk storage.Storage, send func(*pb.Message), now int64) (*Replica, error) {
-	hs, entries, err := disk.Load()
+func New(cfg Config, disk storage.Storage, send func(*pb.Message), now int64) (*Replica, error) {
+	hs, snap, entries, err := disk.Load()
 	if err != nil {
 		return nil, err
 	}
-	return &Replica{
-		Node:    raft.New(cfg, hs, entries, now),
-		store:   kv.NewStore(),
-		disk:    disk,
-		send:    send,
-		pending: map[uint64]pending{},
-	}, nil
+	r := &Replica{
+		Node:          raft.New(cfg.Raft, hs, snap, entries, now),
+		store:         kv.NewStore(),
+		disk:          disk,
+		send:          send,
+		pending:       map[uint64]pending{},
+		snapshotEvery: cfg.SnapshotEntries,
+	}
+	if snap != nil {
+		if err := r.restore(snap); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+func (r *Replica) restore(s *pb.Snapshot) error {
+	if err := r.store.Restore(s.Data); err != nil {
+		return fmt.Errorf("restore %d: %w", s.Index, err)
+	}
+	r.applied = s.Index
+	return nil
 }
 
 // Submit starts a client request. done is called exactly once, from a later
@@ -68,11 +94,16 @@ func (r *Replica) notLeader() *kvpb.Response {
 // means durability is lost and the replica must stop.
 func (r *Replica) Flush() error {
 	rd := r.Node.Ready()
-	if err := r.disk.Save(rd.HardState, rd.Entries); err != nil {
+	if err := r.disk.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
 	for _, m := range rd.Messages {
 		r.send(m)
+	}
+	if rd.Restore != nil {
+		if err := r.restore(rd.Restore); err != nil {
+			return err
+		}
 	}
 	for _, e := range rd.Committed {
 		if err := r.apply(e); err != nil {
@@ -82,11 +113,24 @@ func (r *Replica) Flush() error {
 	if r.Node.Role() != raft.Leader {
 		r.failPending()
 	}
+	return r.maybeCompact()
+}
+
+func (r *Replica) maybeCompact() error {
+	if r.snapshotEvery == 0 || r.applied < r.Node.SnapshotIndex()+r.snapshotEvery {
+		return nil
+	}
+	data, err := r.store.Snapshot()
+	if err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	r.Node.Compact(r.applied, data) // persisted by the next Flush
 	return nil
 }
 
 func (r *Replica) apply(e *pb.Entry) error {
 	var resp *kvpb.Response
+	r.applied = e.Index
 	if len(e.Data) > 0 {
 		req := &kvpb.Request{}
 		if err := proto.Unmarshal(e.Data, req); err != nil {

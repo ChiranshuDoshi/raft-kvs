@@ -27,6 +27,7 @@ type Config struct {
 	ElectionTimeout   time.Duration
 	HeartbeatInterval time.Duration
 	NoSync            bool // skip fsync; unsafe, for benchmarks only
+	SnapshotEntries   uint64
 }
 
 type call struct {
@@ -61,6 +62,9 @@ func Start(cfg Config, lis net.Listener) (*Server, error) {
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = cfg.ElectionTimeout / 6
 	}
+	if cfg.SnapshotEntries == 0 {
+		cfg.SnapshotEntries = 100_000
+	}
 	disk, err := storage.Open(cfg.DataDir, !cfg.NoSync)
 	if err != nil {
 		return nil, err
@@ -89,14 +93,14 @@ func Start(cfg Config, lis net.Listener) (*Server, error) {
 			return nil, err
 		}
 	}
-	s.replica, err = replica.New(raft.Config{
+	s.replica, err = replica.New(replica.Config{SnapshotEntries: cfg.SnapshotEntries, Raft: raft.Config{
 		ID:                  cfg.ID,
 		Peers:               ids,
 		ElectionTimeout:     cfg.ElectionTimeout.Milliseconds(),
 		HeartbeatInterval:   cfg.HeartbeatInterval.Milliseconds(),
 		MaxEntriesPerAppend: 1024,
 		Rand:                rand.New(rand.NewSource(time.Now().UnixNano() + int64(cfg.ID))),
-	}, disk, func(m *pb.Message) {
+	}}, disk, func(m *pb.Message) {
 		if p := s.peers[m.To]; p != nil {
 			p.send(m)
 		}

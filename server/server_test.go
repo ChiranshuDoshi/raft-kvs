@@ -14,6 +14,8 @@ type testCluster struct {
 	addrs   map[uint64]string
 	dirs    map[uint64]string
 	servers map[uint64]*Server
+
+	snapshotEntries uint64
 }
 
 func startCluster(t *testing.T, size int) *testCluster {
@@ -38,7 +40,7 @@ func startCluster(t *testing.T, size int) *testCluster {
 }
 
 func (c *testCluster) start(id uint64, lis net.Listener) {
-	s, err := Start(Config{ID: id, Cluster: c.addrs, DataDir: c.dirs[id]}, lis)
+	s, err := Start(Config{ID: id, Cluster: c.addrs, DataDir: c.dirs[id], SnapshotEntries: c.snapshotEntries}, lis)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -89,5 +91,37 @@ func TestSurvivesServerRestarts(t *testing.T) {
 	v, _, err := clerk.Get(ctx, "k")
 	if err != nil || string(v) != "abbb" {
 		t.Fatalf("got %q, %v", v, err)
+	}
+}
+
+func TestSnapshotsCatchUpARestartedServer(t *testing.T) {
+	c := startCluster(t, 3)
+	for id := range c.servers {
+		c.stop(id)
+	}
+	c.snapshotEntries = 10
+	for id := uint64(1); id <= 3; id++ {
+		c.restart(id)
+	}
+	clerk, err := client.New(c.addrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clerk.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	c.stop(3)
+	for i := 0; i < 50; i++ {
+		if err := clerk.Append(ctx, "k", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.restart(3)
+	// With server 2 gone, nothing commits unless server 3 has caught up.
+	c.stop(2)
+	v, _, err := clerk.Get(ctx, "k")
+	if err != nil || len(v) != 50 {
+		t.Fatalf("got %d bytes, %v", len(v), err)
 	}
 }

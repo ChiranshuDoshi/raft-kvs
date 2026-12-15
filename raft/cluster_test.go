@@ -2,6 +2,7 @@ package raft
 
 import (
 	"math/rand"
+	"strings"
 	"testing"
 
 	pb "github.com/ChiranshuDoshi/raft-kvs/proto/raftpb"
@@ -25,7 +26,7 @@ func newCluster(t *testing.T, size int) *cluster {
 	}
 	for _, id := range peers {
 		c.nodes[id] = New(Config{ID: id, Peers: peers, ElectionTimeout: 100, HeartbeatInterval: 20,
-			Rand: rand.New(rand.NewSource(int64(id)))}, HardState{}, nil, 0)
+			Rand: rand.New(rand.NewSource(int64(id)))}, HardState{}, nil, nil, 0)
 	}
 	return c
 }
@@ -45,6 +46,9 @@ func (c *cluster) deliver() {
 		for id := uint64(1); id <= uint64(len(c.nodes)); id++ {
 			rd := c.nodes[id].Ready()
 			msgs = append(msgs, rd.Messages...)
+			if rd.Restore != nil {
+				c.restore(id, rd.Restore)
+			}
 			c.applied[id] = append(c.applied[id], rd.Committed...)
 		}
 		if len(msgs) == 0 {
@@ -55,6 +59,23 @@ func (c *cluster) deliver() {
 				c.nodes[m.To].Step(c.now, m)
 			}
 		}
+	}
+}
+
+// The test state machine is just the applied entries, so a snapshot of it is
+// their data joined by commas.
+func (c *cluster) snapshot(id uint64) []byte {
+	var parts []string
+	for _, e := range c.applied[id] {
+		parts = append(parts, string(e.Data))
+	}
+	return []byte(strings.Join(parts, ","))
+}
+
+func (c *cluster) restore(id uint64, s *pb.Snapshot) {
+	c.applied[id] = nil
+	for _, d := range strings.Split(string(s.Data), ",") {
+		c.applied[id] = append(c.applied[id], &pb.Entry{Data: []byte(d)})
 	}
 }
 

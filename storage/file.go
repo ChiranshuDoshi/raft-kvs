@@ -36,6 +36,8 @@ type File struct {
 	wal     *os.File
 	sync    bool
 	hs      raft.HardState
+	snap    *pb.Snapshot
+	base    uint64 // entries[0] has index base+1
 	entries []*pb.Entry
 }
 
@@ -50,7 +52,7 @@ func Open(dir string, sync bool) (*File, error) {
 		return nil, err
 	}
 	f := &File{dir: dir, wal: wal, sync: sync}
-	if err := f.replay(); err != nil {
+	if err := f.recover(); err != nil {
 		wal.Close()
 		return nil, err
 	}
@@ -60,6 +62,41 @@ func Open(dir string, sync bool) (*File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+func (f *File) recover() error {
+	snap, err := readSnapshot(filepath.Join(f.dir, "snapshot"))
+	if err != nil {
+		return err
+	}
+	if err := f.replay(); err != nil {
+		return err
+	}
+	if snap == nil {
+		if f.base != 0 {
+			return errors.New("storage: log is compacted but the snapshot is missing")
+		}
+		return nil
+	}
+	f.snap = snap
+	return f.trim(snap)
+}
+
+// trim reconciles the log with the snapshot. The two differ only if a crash
+// hit between writing the snapshot and rewriting the log.
+func (f *File) trim(s *pb.Snapshot) error {
+	last := f.base + uint64(len(f.entries))
+	switch {
+	case f.base == s.Index:
+	case f.base > s.Index:
+		return fmt.Errorf("storage: gap between snapshot %d and log %d", s.Index, f.base+1)
+	case s.Index <= last && f.entries[s.Index-f.base-1].Term == s.Term:
+		f.entries = f.entries[s.Index-f.base:]
+		f.base = s.Index
+	default: // the whole log predates or conflicts with the snapshot
+		f.base, f.entries = s.Index, nil
+	}
+	return nil
 }
 
 func (f *File) replay() error {
@@ -100,10 +137,16 @@ func (f *File) apply(typ byte, payload []byte) error {
 		if err := proto.Unmarshal(payload, e); err != nil {
 			return err
 		}
-		if e.Index == 0 || e.Index > uint64(len(f.entries))+1 {
+		switch {
+		case e.Index == 0:
+			return errors.New("storage: entry with index 0")
+		case len(f.entries) == 0 || e.Index <= f.base:
+			f.base, f.entries = e.Index-1, []*pb.Entry{e}
+		case e.Index <= f.base+uint64(len(f.entries))+1:
+			f.entries = replaceFrom(f.entries, f.base, []*pb.Entry{e})
+		default:
 			return fmt.Errorf("storage: gap in log at index %d", e.Index)
 		}
-		f.entries = replaceFrom(f.entries, 0, []*pb.Entry{e})
 	default:
 		return fmt.Errorf("storage: unknown record type %d", typ)
 	}
@@ -126,28 +169,39 @@ func encodeHardState(hs raft.HardState) []byte {
 }
 
 // Load returns the recovered state.
-func (f *File) Load() (raft.HardState, []*pb.Entry, error) {
-	return f.hs, append([]*pb.Entry(nil), f.entries...), nil
+func (f *File) Load() (raft.HardState, *pb.Snapshot, []*pb.Entry, error) {
+	return f.hs, f.snap, append([]*pb.Entry(nil), f.entries...), nil
 }
 
-// Save appends one batch of records and fsyncs once.
-func (f *File) Save(hs *raft.HardState, entries []*pb.Entry) error {
-	var buf []byte
-	if hs != nil {
-		f.hs = *hs
-		buf = appendRecord(buf, recHardState, encodeHardState(*hs))
-	}
+func appendEntries(buf []byte, entries []*pb.Entry) ([]byte, error) {
 	for _, e := range entries {
 		payload, err := proto.Marshal(e)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		buf = appendRecord(buf, recEntry, payload)
 	}
-	if len(buf) == 0 {
-		return nil
+	return buf, nil
+}
+
+// Save makes the batch durable with one fsync, or, for a snapshot, by
+// atomically replacing the snapshot file and then the log.
+func (f *File) Save(hs *raft.HardState, snap *pb.Snapshot, entries []*pb.Entry) error {
+	if hs != nil {
+		f.hs = *hs
 	}
-	f.entries = replaceFrom(f.entries, 0, entries)
+	if snap != nil {
+		return f.install(snap, entries)
+	}
+	var buf []byte
+	if hs != nil {
+		buf = appendRecord(buf, recHardState, encodeHardState(*hs))
+	}
+	buf, err := appendEntries(buf, entries)
+	if err != nil || len(buf) == 0 {
+		return err
+	}
+	f.entries = replaceFrom(f.entries, f.base, entries)
 	if _, err := f.wal.Write(buf); err != nil {
 		return err
 	}
@@ -155,6 +209,73 @@ func (f *File) Save(hs *raft.HardState, entries []*pb.Entry) error {
 		return f.wal.Sync()
 	}
 	return nil
+}
+
+func (f *File) install(snap *pb.Snapshot, entries []*pb.Entry) error {
+	payload, err := proto.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	payload = binary.LittleEndian.AppendUint32(payload, crc32.Checksum(payload, crcTable))
+	if err := f.writeFile("snapshot", payload); err != nil {
+		return err
+	}
+	buf := appendRecord(nil, recHardState, encodeHardState(f.hs))
+	if buf, err = appendEntries(buf, entries); err != nil {
+		return err
+	}
+	if err := f.writeFile("wal", buf); err != nil {
+		return err
+	}
+	wal, err := os.OpenFile(filepath.Join(f.dir, "wal"), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	f.wal.Close()
+	f.wal = wal
+	f.snap, f.base, f.entries = snap, snap.Index, append([]*pb.Entry(nil), entries...)
+	return nil
+}
+
+// writeFile atomically replaces a file in the storage directory.
+func (f *File) writeFile(name string, data []byte) error {
+	path := filepath.Join(f.dir, name)
+	tmp, err := os.Create(path + ".tmp")
+	if err != nil {
+		return err
+	}
+	defer tmp.Close()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if f.sync {
+		if err := tmp.Sync(); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return err
+	}
+	if f.sync {
+		return syncDir(f.dir)
+	}
+	return nil
+}
+
+func readSnapshot(path string) (*pb.Snapshot, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	n := len(b) - 4
+	if n < 0 || crc32.Checksum(b[:n], crcTable) != binary.LittleEndian.Uint32(b[n:]) {
+		return nil, errors.New("storage: corrupt snapshot")
+	}
+	s := &pb.Snapshot{}
+	return s, proto.Unmarshal(b[:n], s)
 }
 
 // Close closes the log file.
