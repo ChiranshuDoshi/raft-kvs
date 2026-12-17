@@ -23,7 +23,10 @@ type pending struct {
 
 // Replica is one server's consensus and state machine.
 type Replica struct {
-	Node    *raft.Node
+	Node *raft.Node
+	// OnApply, if set, observes every committed entry.
+	OnApply func(*pb.Entry)
+
 	store   *kv.Store
 	disk    storage.Storage
 	send    func(*pb.Message)
@@ -131,6 +134,9 @@ func (r *Replica) maybeCompact() error {
 func (r *Replica) apply(e *pb.Entry) error {
 	var resp *kvpb.Response
 	r.applied = e.Index
+	if r.OnApply != nil {
+		r.OnApply(e)
+	}
 	if len(e.Data) > 0 {
 		req := &kvpb.Request{}
 		if err := proto.Unmarshal(e.Data, req); err != nil {
