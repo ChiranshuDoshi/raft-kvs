@@ -6,6 +6,7 @@
 package raft
 
 import (
+	"math"
 	"math/rand"
 	"sort"
 
@@ -33,6 +34,11 @@ type Config struct {
 	Peers             []uint64 // every voter, including ID
 	ElectionTimeout   int64    // actual timeout is random in [T, 2T)
 	HeartbeatInterval int64
+	// LeaseDuration is how long after sending a majority-acknowledged
+	// heartbeat a leader may serve reads locally; 0 disables leases. It is
+	// safe only if LeaseDuration < ElectionTimeout*(1-d)/(1+d), where clock
+	// rates stay within 1 +- d of real time.
+	LeaseDuration int64
 	// MaxEntriesPerAppend bounds one append message; 0 means unbounded.
 	MaxEntriesPerAppend int
 	Rand                *rand.Rand
@@ -62,6 +68,9 @@ type progress struct {
 	next  uint64 // next index to send
 	match uint64 // highest index known replicated
 	heard int64  // local time of the last response
+	// acked is the send time, on the leader clock, of the latest message this
+	// follower has answered. The lease is measured from it.
+	acked int64
 	// snapshotUntil suppresses resending a snapshot that may be in flight.
 	snapshotUntil int64
 }
@@ -195,7 +204,7 @@ func (n *Node) Step(now int64, m *pb.Message) {
 	n.now = now
 	fromLeader := m.Type == pb.MessageType_MSG_APPEND || m.Type == pb.MessageType_MSG_SNAPSHOT
 	isVote := m.Type == pb.MessageType_MSG_PRE_VOTE || m.Type == pb.MessageType_MSG_VOTE
-	if isVote && m.Term > n.hs.Term && n.hasLiveLeader(now) {
+	if isVote && m.Term >= n.hs.Term && n.hasLiveLeader(now) {
 		return // do not even adopt the term: the sender is disruptive
 	}
 
@@ -261,6 +270,20 @@ func (n *Node) Step(now int64, m *pb.Message) {
 			n.handleAppendResp(now, m)
 		}
 	}
+}
+
+// LeaseValid reports whether this node may answer a read from its own state.
+// No other node can have been elected: a majority heard from us within the
+// last election timeout and refuses to vote until it expires. The leader must
+// also have committed in its own term, or its commit index may be stale.
+func (n *Node) LeaseValid(now int64) bool {
+	if n.role != Leader || n.cfg.LeaseDuration == 0 {
+		return false
+	}
+	if t, _ := n.log.term(n.commit); t != n.hs.Term {
+		return false
+	}
+	return n.quorum(now, func(p *progress) int64 { return p.acked })+n.cfg.LeaseDuration > now
 }
 
 // hasLiveLeader reports whether this node has recent evidence that the current
@@ -350,7 +373,7 @@ func (n *Node) becomeLeader(now int64) {
 	n.prog = map[uint64]*progress{}
 	for _, p := range n.cfg.Peers {
 		if p != n.cfg.ID {
-			n.prog[p] = &progress{next: n.log.lastIndex() + 1, heard: now}
+			n.prog[p] = &progress{next: n.log.lastIndex() + 1, heard: now, acked: math.MinInt64 / 2}
 		}
 	}
 	// A no-op in the new term lets entries from earlier terms commit.

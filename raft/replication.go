@@ -56,7 +56,7 @@ func (n *Node) sendAppend(to uint64) {
 	}
 	n.send(&pb.Message{Type: pb.MessageType_MSG_APPEND, To: to,
 		LogIndex: prev, LogTerm: prevTerm,
-		Entries: n.log.slice(p.next, last), Commit: n.commit})
+		Entries: n.log.slice(p.next, last), Commit: n.commit, SentAt: n.now})
 	p.next = last + 1
 }
 
@@ -65,17 +65,17 @@ func (n *Node) sendSnapshot(to uint64, p *progress) {
 	if n.now < p.snapshotUntil {
 		// Still waiting; an empty append keeps the follower from campaigning.
 		n.send(&pb.Message{Type: pb.MessageType_MSG_APPEND, To: to,
-			LogIndex: n.log.snapIndex, LogTerm: n.log.snapTerm, Commit: n.commit})
+			LogIndex: n.log.snapIndex, LogTerm: n.log.snapTerm, Commit: n.commit, SentAt: n.now})
 		return
 	}
-	n.send(&pb.Message{Type: pb.MessageType_MSG_SNAPSHOT, To: to, Snapshot: n.log.snap})
+	n.send(&pb.Message{Type: pb.MessageType_MSG_SNAPSHOT, To: to, Snapshot: n.log.snap, SentAt: n.now})
 	p.snapshotUntil = n.now + n.cfg.ElectionTimeout
 	p.next = n.log.snapIndex + 1
 }
 
 func (n *Node) handleSnapshot(m *pb.Message) {
 	s := m.Snapshot
-	resp := &pb.Message{Type: pb.MessageType_MSG_APPEND_RESP, To: m.From}
+	resp := &pb.Message{Type: pb.MessageType_MSG_APPEND_RESP, To: m.From, SentAt: m.SentAt}
 	switch t, ok := n.log.term(s.Index); {
 	case s.Index <= n.commit:
 		resp.LogIndex = n.commit
@@ -91,7 +91,7 @@ func (n *Node) handleSnapshot(m *pb.Message) {
 }
 
 func (n *Node) handleAppend(m *pb.Message) {
-	resp := &pb.Message{Type: pb.MessageType_MSG_APPEND_RESP, To: m.From}
+	resp := &pb.Message{Type: pb.MessageType_MSG_APPEND_RESP, To: m.From, SentAt: m.SentAt}
 
 	// Everything up to commit is known to match the leader, so a stale append
 	// that starts before it only needs to learn where we are.
@@ -145,6 +145,7 @@ func (n *Node) handleAppendResp(now int64, m *pb.Message) {
 		return
 	}
 	p.heard = now
+	p.acked = max(p.acked, m.SentAt)
 	if m.Reject {
 		next := max(p.match+1, min(m.RejectHint, p.next))
 		if next < p.next {
