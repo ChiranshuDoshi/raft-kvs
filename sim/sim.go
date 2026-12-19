@@ -26,6 +26,15 @@ const (
 	opTimeout         = 3000
 )
 
+// ReadMode selects how gets are served.
+type ReadMode int
+
+const (
+	ReadsBySeed ReadMode = iota
+	LogReads
+	LeaseReads
+)
+
 // Options selects a run.
 type Options struct {
 	Seed    int64
@@ -34,6 +43,11 @@ type Options struct {
 	HealMS  int64 // fault-free tail so clients can finish, default 2000
 	// MaxDrift bounds each node's clock rate to 1 +- MaxDrift, default 0.09.
 	MaxDrift float64
+	// Reads selects how gets are served; by default the seed decides.
+	Reads ReadMode
+	// Lease overrides the lease duration, to show the checker catching an
+	// unsafe one.
+	Lease int64
 }
 
 // Stats describes what a run exercised.
@@ -42,6 +56,7 @@ type Stats struct {
 	Elections, Crashes, Partitions, Pauses int
 	Snapshots                              int // installed from a leader
 	Dropped                                int
+	LeaseReads                             int
 }
 
 // Report is the outcome of a run. Err is nil if every check passed.
@@ -192,10 +207,12 @@ func (w *world) boot(n *node) {
 	now := n.clock(w.t)
 	r, err := replica.New(replica.Config{
 		SnapshotEntries: 25,
+		LeaseReads:      w.opts.Reads == LeaseReads,
 		Raft: raft.Config{
 			ID: n.id, Peers: w.ids,
 			ElectionTimeout: electionTimeout, HeartbeatInterval: heartbeatInterval,
 			MaxEntriesPerAppend: 8,
+			LeaseDuration:       w.opts.Lease,
 			Rand:                rand.New(rand.NewSource(w.rng.Int63())),
 		},
 	}, n.disk, w.send, now)
@@ -224,8 +241,10 @@ func (w *world) crash(n *node, downFor int64) {
 }
 
 func (w *world) flush(n *node) {
-	before := n.replica.Node.SnapshotIndex()
-	if err := n.replica.Flush(); err != nil {
+	before, served := n.replica.Node.SnapshotIndex(), n.replica.LeaseServed
+	err := n.replica.Flush()
+	w.stats.LeaseReads += n.replica.LeaseServed - served
+	if err != nil {
 		if errors.Is(err, errCrash) {
 			w.crash(n, 10+w.rng.Int63n(800))
 		} else {
@@ -365,6 +384,12 @@ func Run(opts Options) Report {
 	if opts.Nodes == 0 {
 		opts.Nodes = 3 + 2*rng.Intn(2)
 	}
+	if opts.Reads == ReadsBySeed {
+		opts.Reads = LogReads + ReadMode(rng.Intn(2))
+	}
+	if opts.Lease == 0 {
+		opts.Lease = electionTimeout * 4 / 5
+	}
 	w := &world{
 		opts: opts, rng: rng, faulty: true,
 		nodes: map[uint64]*node{}, blocked: map[[2]uint64]bool{},
@@ -465,6 +490,10 @@ func (c *client) invoke() {
 		req.Op, req.Value, req.Expected = kvpb.Op_OP_CAS, value, []byte(c.seen[req.Key])
 	default:
 		req.Op = kvpb.Op_OP_DELETE
+	}
+	// A client with a stale idea of the leader is what exposes stale reads.
+	if w.rng.Intn(4) == 0 {
+		c.target = w.rng.Intn(len(w.ids))
 	}
 	w.seq++
 	c.req, c.call, c.started = req, w.seq, w.t

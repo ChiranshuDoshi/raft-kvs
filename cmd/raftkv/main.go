@@ -21,6 +21,7 @@ func main() {
 	flag.StringVar(&cfg.DataDir, "data", "", "data directory (default data/<id>)")
 	flag.DurationVar(&cfg.ElectionTimeout, "election", 300*time.Millisecond, "election timeout")
 	flag.Uint64Var(&cfg.SnapshotEntries, "snapshot-entries", 100_000, "compact the log this often")
+	flag.BoolVar(&cfg.LeaseReads, "lease-reads", false, "serve gets under a leader lease (assumes bounded clock drift)")
 	flag.Parse()
 
 	members, err := client.ParseCluster(*cluster)

@@ -28,6 +28,7 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	NoSync            bool // skip fsync; unsafe, for benchmarks only
 	SnapshotEntries   uint64
+	LeaseReads        bool // serve gets under a leader lease instead of the log
 }
 
 type call struct {
@@ -93,7 +94,13 @@ func Start(cfg Config, lis net.Listener) (*Server, error) {
 			return nil, err
 		}
 	}
-	s.replica, err = replica.New(replica.Config{SnapshotEntries: cfg.SnapshotEntries, Raft: raft.Config{
+	// 4/5 of the election timeout tolerates clock rates within 10% of true.
+	var lease int64
+	if cfg.LeaseReads {
+		lease = cfg.ElectionTimeout.Milliseconds() * 4 / 5
+	}
+	s.replica, err = replica.New(replica.Config{SnapshotEntries: cfg.SnapshotEntries, LeaseReads: cfg.LeaseReads, Raft: raft.Config{
+		LeaseDuration:       lease,
 		ID:                  cfg.ID,
 		Peers:               ids,
 		ElectionTimeout:     cfg.ElectionTimeout.Milliseconds(),

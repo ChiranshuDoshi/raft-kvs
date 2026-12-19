@@ -18,7 +18,15 @@ func main() {
 	runs := flag.Int("runs", 10_000, "number of seeds")
 	first := flag.Int64("seed", 0, "first seed")
 	workers := flag.Int("workers", runtime.NumCPU(), "parallel runs")
+	reads := flag.String("reads", "mixed", "mixed, log, or lease")
+	lease := flag.Int64("lease", 0, "override the lease in virtual ms (election timeout is 100)")
+	drift := flag.Float64("drift", 0, "override the maximum clock drift (default 0.09)")
 	flag.Parse()
+	mode, ok := map[string]sim.ReadMode{"mixed": sim.ReadsBySeed, "log": sim.LogReads, "lease": sim.LeaseReads}[*reads]
+	if !ok {
+		fmt.Fprintln(os.Stderr, "bad -reads")
+		os.Exit(2)
+	}
 
 	seeds := make(chan int64)
 	reports := make(chan sim.Report)
@@ -28,7 +36,7 @@ func main() {
 		go func() {
 			defer wg.Done()
 			for s := range seeds {
-				r := sim.Run(sim.Options{Seed: s})
+				r := sim.Run(sim.Options{Seed: s, Reads: mode, Lease: *lease, MaxDrift: *drift})
 				r.History = nil
 				reports <- r
 			}
@@ -64,12 +72,14 @@ func main() {
 		total.Pauses += s.Pauses
 		total.Snapshots += s.Snapshots
 		total.Dropped += s.Dropped
+		total.LeaseReads += s.LeaseReads
 		if done%1000 == 0 {
 			fmt.Printf("%d/%d runs, %d failed\n", done, *runs, failed)
 		}
 	}
 	fmt.Printf("\nruns %d  failed %d  undecided %d  in %s\n", done, failed, unknown, time.Since(start).Round(time.Second))
 	fmt.Printf("ops %d  unanswered %d  elections %d\n", total.Ops, total.Pending, total.Elections)
+	fmt.Printf("lease reads %d\n", total.LeaseReads)
 	fmt.Printf("crashes %d  partitions %d  pauses %d  snapshots %d  dropped messages %d\n",
 		total.Crashes, total.Partitions, total.Pauses, total.Snapshots, total.Dropped)
 	if failed > 0 || unknown > 0 {

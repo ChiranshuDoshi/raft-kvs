@@ -21,6 +21,11 @@ type pending struct {
 	done func(*kvpb.Response)
 }
 
+type read struct {
+	key  string
+	done func(*kvpb.Response)
+}
+
 // Replica is one server's consensus and state machine.
 type Replica struct {
 	Node *raft.Node
@@ -34,6 +39,11 @@ type Replica struct {
 
 	snapshotEvery uint64
 	applied       uint64
+
+	leaseReads bool
+	reads      []read // waiting for the next Flush
+	// LeaseServed counts gets answered without the log.
+	LeaseServed int
 }
 
 // Config describes a replica.
@@ -42,6 +52,9 @@ type Config struct {
 	// SnapshotEntries compacts the log after this many applied entries; 0
 	// never compacts.
 	SnapshotEntries uint64
+	// LeaseReads serves gets from the state of the leader while it holds a lease,
+	// instead of appending them to the log. Raft.LeaseDuration must be set.
+	LeaseReads bool
 }
 
 // New restores a replica from disk. send must not block.
@@ -57,6 +70,7 @@ func New(cfg Config, disk storage.Storage, send func(*pb.Message), now int64) (*
 		send:          send,
 		pending:       map[uint64]pending{},
 		snapshotEvery: cfg.SnapshotEntries,
+		leaseReads:    cfg.LeaseReads,
 	}
 	if snap != nil {
 		if err := r.restore(snap); err != nil {
@@ -77,6 +91,11 @@ func (r *Replica) restore(s *pb.Snapshot) error {
 // Submit starts a client request. done is called exactly once, from a later
 // call into the replica (or immediately), and must not block.
 func (r *Replica) Submit(now int64, req *kvpb.Request, done func(*kvpb.Response)) {
+	if r.leaseReads && req.Op == kvpb.Op_OP_GET && r.Node.LeaseValid(now) {
+		// Answered after Flush has applied everything committed by now.
+		r.reads = append(r.reads, read{req.Key, done})
+		return
+	}
 	data, err := proto.Marshal(req)
 	if err != nil {
 		panic(err)
@@ -113,6 +132,7 @@ func (r *Replica) Flush() error {
 			return err
 		}
 	}
+	r.serveReads()
 	if r.Node.Role() != raft.Leader {
 		r.failPending()
 	}
@@ -129,6 +149,16 @@ func (r *Replica) maybeCompact() error {
 	}
 	r.Node.Compact(r.applied, data) // persisted by the next Flush
 	return nil
+}
+
+// serveReads runs after the Ready's committed entries are applied, so the state
+// covers the commit index each read saw when its lease was checked.
+func (r *Replica) serveReads() {
+	for _, q := range r.reads {
+		r.LeaseServed++
+		q.done(r.store.Get(q.key))
+	}
+	r.reads = r.reads[:0]
 }
 
 func (r *Replica) apply(e *pb.Entry) error {
