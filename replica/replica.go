@@ -116,10 +116,22 @@ func (r *Replica) notLeader() *kvpb.Response {
 // means durability is lost and the replica must stop.
 func (r *Replica) Flush() error {
 	rd := r.Node.Ready()
+	// A leader may send appends while its own disk write is in progress
+	// (dissertation section 10.2.1): it handles no reply until Save returns,
+	// so it never counts itself toward a commit before the entry is durable.
+	// Everything else, votes and acknowledgements above all, must wait.
+	var after []*pb.Message
+	for _, m := range rd.Messages {
+		if m.Type == pb.MessageType_MSG_APPEND && rd.HardState == nil && rd.Snapshot == nil {
+			r.send(m)
+		} else {
+			after = append(after, m)
+		}
+	}
 	if err := r.disk.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
-	for _, m := range rd.Messages {
+	for _, m := range after {
 		r.send(m)
 	}
 	if rd.Restore != nil {
