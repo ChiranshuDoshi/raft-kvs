@@ -105,6 +105,11 @@ func (r *Replica) Submit(now int64, req *kvpb.Request, done func(*kvpb.Response)
 		done(r.notLeader())
 		return
 	}
+	// An unanswered request can still hold this slot if leadership was lost and
+	// regained since the last Flush.
+	if old, ok := r.pending[index]; ok {
+		old.done(r.notLeader())
+	}
 	r.pending[index] = pending{term: term, done: done}
 }
 

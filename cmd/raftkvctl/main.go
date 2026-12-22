@@ -6,7 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc"
@@ -72,7 +74,7 @@ func main() {
 }
 
 func status(ctx context.Context, members map[uint64]string) {
-	for id := uint64(1); id <= uint64(len(members)); id++ {
+	for _, id := range slices.Sorted(maps.Keys(members)) {
 		conn, err := grpc.NewClient(members[id], grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			log.Fatal(err)
